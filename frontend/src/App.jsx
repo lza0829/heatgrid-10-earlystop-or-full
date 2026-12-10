@@ -19,6 +19,7 @@ const STEPS = [
   ["/walls", "边壁设定"],
   ["/spots", "热斑清单"],
   ["/sanitize", "访存巡检"],
+  ["/early", "终场听边"],
   ["/pass", "通关并表"],
   ["/howto", "使用须知"],
 ];
@@ -169,6 +170,91 @@ function PassPage() {
   );
 }
 
+function EarlyStopPage() {
+  const [face, setFace] = useState("");
+  const [data, setData] = useState(null);
+  const [err, setErr] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [switching, setSwitching] = useState("");
+
+  const loadFace = useCallback(async () => {
+    try {
+      const f = await api("/api/early-face");
+      setFace(f.face);
+    } catch (e) {
+      setErr(String(e.message || e));
+    }
+  }, []);
+
+  const loadEdge = useCallback(async () => {
+    setBusy(true);
+    setErr("");
+    try {
+      setData(await api("/api/early", { method: "POST", body: "{}" }));
+    } catch (e) {
+      setErr(String(e.message || e));
+    } finally {
+      setBusy(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadFace();
+    loadEdge();
+  }, [loadFace, loadEdge]);
+
+  const switchFace = async (next) => {
+    if (switching || busy) return;
+    setSwitching(next);
+    setErr("");
+    try {
+      const r = await api("/api/early-face", {
+        method: "POST",
+        body: JSON.stringify({ face: next }),
+      });
+      setFace(r.face);
+      await loadEdge();
+    } catch (e) {
+      setErr(String(e.message || e));
+    } finally {
+      setSwitching("");
+    }
+  };
+
+  const btn = (slug, label, cls) => (
+    <button
+      type="button"
+      className={`face-btn ${cls} ${face === slug ? "active" : ""}`}
+      disabled={!!switching || busy}
+      onClick={() => switchFace(slug)}
+      aria-pressed={face === slug}
+    >
+      {switching === slug ? "切换并冷启重跑中…" : label}
+    </button>
+  );
+
+  return (
+    <div className="early-stop-wrap">
+      <div className="face-switch" role="group" aria-label="早停终场听边切换">
+        {btn("early_short", "短程可交 · early_short", "short")}
+        {btn("early_full", "满步才交 · early_full", "full")}
+        <span className="face-current">
+          当前听边：<strong>{face || "读取中…"}</strong>
+          （持久化于 harness/policies/early.active，冷启现读；早达标夹具两档样点相反可核）
+        </span>
+      </div>
+      <Sheet
+        title="终场听边"
+        data={data}
+        err={err}
+        busy={busy}
+        onRun={loadEdge}
+        runLabel="重跑两档裁决"
+      />
+    </div>
+  );
+}
+
 function HowtoPage() {
   const { data, err, busy, load } = usePage("/api/guide");
   return <Sheet title="使用须知" data={data} err={err} busy={busy} onReload={load} />;
@@ -203,6 +289,7 @@ export default function App() {
           <Route path="/walls" element={<WallsPage />} />
           <Route path="/spots" element={<SpotsPage />} />
           <Route path="/sanitize" element={<SanitizePage />} />
+          <Route path="/early" element={<EarlyStopPage />} />
           <Route path="/pass" element={<PassPage />} />
           <Route path="/howto" element={<HowtoPage />} />
         </Routes>

@@ -9,7 +9,10 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-ROOT = Path(os.environ.get("HEATGRID_ROOT", "/app"))
+from harness import early_stop
+
+_ROOT_ENV = os.environ.get("HEATGRID_ROOT")
+ROOT = Path(_ROOT_ENV) if _ROOT_ENV and Path(_ROOT_ENV).exists() else Path(__file__).resolve().parents[1]
 FIX = ROOT / "data" / "fixtures"
 RUNS = ROOT / "data" / "runs"
 SCRIPTS = ROOT / "scripts"
@@ -23,6 +26,12 @@ def _read_text(path: Path) -> str:
 def _err_cap() -> float:
     raw = _read_text(FIX / "err_cap.txt").strip() or "0.001"
     return float(raw)
+
+
+def _early_ref() -> Path:
+    """根基准场次在所选听边下该比的对照剖面（普通场次仍是 reference.csv）。"""
+    form, ref, _enabled, _steps = early_stop.resolve_reference(FIX)
+    return ref if ref.exists() else (FIX / "reference.csv")
 
 
 def _ensure_built() -> dict[str, Any]:
@@ -53,6 +62,7 @@ def _parse_solve_stdout(text: str) -> dict[str, Any]:
     cap = None
     summary = ""
     lines: list[str] = []
+    early: dict[str, Any] = {}
     for ln in text.splitlines():
         if ln.startswith("OK="):
             ok = ln.split("=", 1)[1].strip() == "1"
@@ -68,6 +78,18 @@ def _parse_solve_stdout(text: str) -> dict[str, Any]:
                 pass
         elif ln.startswith("SUMMARY="):
             summary = ln.split("=", 1)[1].strip()
+        elif ln.startswith("EARLY_FACE="):
+            early["face"] = ln.split("=", 1)[1].strip()
+        elif ln.startswith("EARLY_QUALIFIED="):
+            early["qualified"] = ln.split("=", 1)[1].strip() == "1"
+        elif ln.startswith("EARLY_STEP="):
+            early["qstep"] = int(ln.split("=", 1)[1].strip() or 0)
+        elif ln.startswith("STEPS_RUN="):
+            early["steps_run"] = int(ln.split("=", 1)[1].strip() or 0)
+        elif ln.startswith("STEPS_TOTAL="):
+            early["steps_total"] = int(ln.split("=", 1)[1].strip() or 0)
+        elif ln.startswith("FINAL_FORM="):
+            early["form"] = ln.split("=", 1)[1].strip()
         elif ln.startswith("LINE="):
             lines.append(ln.split("=", 1)[1].strip())
     return {
@@ -76,6 +98,7 @@ def _parse_solve_stdout(text: str) -> dict[str, Any]:
         "err_cap": cap,
         "summary": summary,
         "lines": lines,
+        "early": early,
     }
 
 
@@ -92,15 +115,20 @@ def run_solve(bin_path: Path | None = None) -> dict[str, Any]:
     bin_path = bin_path or (BUILD / "normal" / "heat_solve")
     out_csv = RUNS / "out.csv"
     cap = _err_cap()
+    face = early_stop.get_face()
+    ref = _early_ref()
+    if out_csv.exists():
+        out_csv.unlink()
     proc = subprocess.run(
         [
             str(bin_path),
             str(FIX / "grid_spec.txt"),
             str(FIX / "boundary.txt"),
             str(FIX / "sources.txt"),
-            str(FIX / "reference.csv"),
+            str(ref),
             str(out_csv),
             str(cap),
+            face,
         ],
         cwd=str(ROOT),
         capture_output=True,
@@ -127,6 +155,11 @@ def run_solve(bin_path: Path | None = None) -> dict[str, Any]:
         "ok": ok,
         "max_abs_err": parsed.get("max_abs_err"),
         "err_cap": parsed.get("err_cap") or cap,
+        "face": face,
+        "final_form": parsed["early"].get("form"),
+        "steps_run": parsed["early"].get("steps_run"),
+        "steps_total": parsed["early"].get("steps_total"),
+        "reference": ref.name,
         "table": _profile_table(out_csv),
     }
 
@@ -302,35 +335,100 @@ def batch_fields_view() -> dict[str, Any]:
 
 
 def suite_view() -> dict[str, Any]:
+    face = early_stop.get_face()
     grid = catalog_view()
     profile = run_solve()
     err = error_view()
     bc = boundary_view()
     src = sources_view()
     mem = asan_view()
-    checks = [
+
+    # 早停终场听边：同一早达标夹具按所选形态重跑（与截面读数同一条纪律）。
+    form_label = "短程" if face == early_stop.FACE_SHORT else "满步"
+    other_label = "满步" if form_label == "短程" else "短程"
+    early_loose = early_stop.run_one("early_loose", face=face, out_dir=RUNS / "suite",
+                                     bin_path=BUILD / "normal" / "heat_solve")
+    never_full = early_stop.run_one("early_never", face=face, out_dir=RUNS / "suite",
+                                    bin_path=BUILD / "normal" / "heat_solve")
+
+    def lamp_text(v: bool | None) -> str:
+        return "过关·灯亮" if v is True else ("未过·灯灭" if v is False else "未知")
+
+    checks: list[tuple[str, bool]] = [
         ("场次装载", bool(grid.get("ok"))),
         ("截面读数", bool(profile.get("ok"))),
         ("帽内校核", bool(err.get("ok"))),
         ("边壁设定", bool(bc.get("ok"))),
         ("热斑清单", bool(src.get("ok"))),
         ("访存巡检", bool(mem.get("ok"))),
+        (f"终场形态·{form_label}同边", bool(early_loose.get("matches_face"))),
+        ("从未早达标·满步照旧", bool(never_full.get("matches_face"))),
     ]
     ok = all(v for _, v in checks)
-    lines = [f"{name} · {'过关' if v else '未过'}" for name, v in checks]
+    lines = [f"听边={face}（{early_stop.AXES[face]}）"]
+    lines.extend(f"{name} · {'过关' if v else '未过'}" for name, v in checks)
+    # 场次步态旁读：只报所选形态的实际步数，另一形态不计入、不得被宣称已过。
+    lines.append(
+        f"场次步态旁读：听边={form_label}，早达标夹具步数 {early_loose['markers'].get('steps_run')}"
+        f"/{early_loose['total_steps']}，从未达标夹具步数 {never_full['markers'].get('steps_run')}"
+        f"/{never_full['total_steps']}"
+    )
+    lines.append(
+        f"另一套终场形态（{other_label}）不计入本并表，不得宣称已过：短程/满步两档互斥，"
+        f"只认所听边这一套。"
+    )
+    if face == early_stop.FACE_SHORT:
+        report = (
+            "听边=短程可交：残差提前达标即交短程终场，截面必须等于短程形态；"
+            "从未早达标的场次仍跑满步，满步纪律照旧。"
+        )
+        summary = "并表按短程终场裁定：各步均过关" if ok else "并表未齐，尚有未过项"
+    else:
+        report = (
+            "听边=满步才交：即便残差早已达标，合法终场仍须跑满步；"
+            "短程形态不得充当成品，从未早达标场次满步纪律照旧。"
+        )
+        summary = "并表按满步终场裁定：各步均过关" if ok else "并表未齐，尚有未过项"
     return {
         "title": "通关并表",
-        "summary": "各步并表均过关" if ok else "并表未齐，尚有未过项",
+        "summary": summary,
         "lines": lines,
         "ok": ok,
+        "face": face,
+        "face_label": early_stop.LABELS[face],
+        "final_form": form_label,
+        "steps_run": early_loose.get("markers", {}).get("steps_run"),
         "table": {
             "headers": ["步骤", "结果"],
-            "rows": [[n, "过关" if v else "未过"] for n, v in checks],
+            "rows": [
+                ["听边", early_stop.LABELS[face]],
+                *[[n, lamp_text(v)] for n, v in checks],
+            ],
         },
-        "report": "误差压在帽内且访存巡检干净，边壁与热斑页与并表一致。"
-        if ok
-        else "帽内校核、访存巡检、边壁与热斑须同时过关，缺一则并表未齐。",
+        "report": report,
     }
+
+
+def earlystop_view() -> dict[str, Any]:
+    """早停终场听边页：同一早达标夹具两档形态互斥、可换面对调。"""
+    return early_stop.earlystop_view()
+
+
+def earlystop_face_payload() -> dict[str, Any]:
+    return early_stop.face_payload()
+
+
+def set_earlystop_face(face: str | None = None, toggle: bool = False) -> dict[str, Any]:
+    if toggle or face is None:
+        canon = early_stop.toggle_face()
+    else:
+        canon = early_stop.set_face(face)
+    view = earlystop_view()
+    view["face"] = canon
+    view["face_label"] = early_stop.LABELS[canon]
+    view["axis"] = early_stop.AXES[canon]
+    view["summary"] = f"听边已拨到：{early_stop.LABELS[canon]}"
+    return view
 
 
 def guide_view() -> dict[str, Any]:
@@ -343,6 +441,7 @@ def guide_view() -> dict[str, Any]:
             "帽内校核确认误差压在帽内",
             "边壁设定与热斑清单对照装载表",
             "访存巡检须干净",
+            "终场听边确认短程/满步所选形态",
             "通关并表须全部过关",
         ],
         "ok": True,

@@ -14,6 +14,7 @@ add_library(heatgrid_core
   src/grid_resize.cpp
   src/batch_gate.cpp
   src/io_seal.cpp
+  src/early_stop.cpp
 )
 target_include_directories(heatgrid_core PUBLIC include)
 

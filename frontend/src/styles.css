@@ -241,6 +241,48 @@ button.ghost {
   color: var(--ink);
 }
 
+/* 早停终场听边切换（Topic-10） */
+.early-stop-wrap {
+  display: grid;
+  gap: 1rem;
+}
+
+.face-switch {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.55rem;
+  padding: 0.85rem 1rem;
+  background: var(--paper);
+  border: 2px solid var(--ink);
+  box-shadow: 3px 3px 0 var(--ink);
+}
+
+.face-btn {
+  background: var(--paper);
+  color: var(--ink);
+}
+
+.face-btn.short.active {
+  background: var(--moss);
+  color: #f4fbef;
+}
+
+.face-btn.full.active {
+  background: var(--clay);
+  color: #fff8f2;
+}
+
+.face-current {
+  font-size: 0.86rem;
+  color: var(--muted);
+  margin-left: auto;
+}
+
+.face-current strong {
+  color: var(--ink);
+}
+
 @media (max-width: 720px) {
   .mast {
     flex-direction: column;
